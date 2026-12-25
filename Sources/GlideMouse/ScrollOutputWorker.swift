@@ -1,8 +1,9 @@
 import AppKit
 import MouseCore
 
-/// The tap submits value snapshots only. Filtering, timers, event construction and
-/// posting live on this independent serial queue, never under the ingress lock.
+/// The tap submits value snapshots only. Smoothing, frame pacing, event
+/// construction and posting live on this independent serial queue, never under
+/// the ingress lock.
 final class ScrollOutputWorker {
     private struct Context: Equatable {
         var point: CGPoint
@@ -16,7 +17,9 @@ final class ScrollOutputWorker {
         var generation: UInt64
     }
     private struct MiddleInput {
-        var emission: ScrollEmission
+        var dx: Double
+        var dy: Double
+        var phase: ScrollPhase
         var context: Context
         var generation: UInt64
     }
@@ -45,19 +48,18 @@ final class ScrollOutputWorker {
     private let postEvent: (CGEvent) -> Void
     private let automaticTicks: Bool
 
-    // Output-queue-owned state, including the actual posted native lifecycles.
-    private var session = SmoothScrollSession()
-    private var wheelBuilder = ScrollEventBuilder()
-    private var middleBuilder = ScrollEventBuilder()
+    // Output-queue-owned state. The engine owns displacement, rounding and
+    // phase lifecycle; the worker only tracks what was actually posted and where.
+    private var engine = SmoothScrollEngine()
+    private var middlePixels = PixelScrollAccumulator()
+    private var middleActive = false
+    private let eventFactory = ScrollEventFactory()
     private var timer: DispatchSourceTimer?
     private var outputWheelGeneration: UInt64 = 0
     private var outputMiddleGeneration: UInt64 = 0
     private var wheelContext = Context(point: .zero, flags: [])
     private var middleContext = Context(point: .zero, flags: [])
-    private var wheelPhase: ScrollEmissionPhase?
-    private var middleActive = false
-    private var remainingX = 0.0
-    private var remainingY = 0.0
+    private var postedWheelPhase: ScrollPhase?
 
     convenience init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                      isLocked: @escaping () -> Bool = { SessionAccessState.screenIsLocked },
@@ -119,7 +121,7 @@ final class ScrollOutputWorker {
         wakeLocked()
     }
 
-    func middle(dx: Double, dy: Double, phase: ScrollEmissionPhase,
+    func middle(dx: Double, dy: Double, phase: ScrollPhase,
                 at point: CGPoint, flags: CGEventFlags) {
         guard Self.valid(dx: dx, dy: dy, point: point) else { return }
         switch phase {
@@ -132,11 +134,11 @@ final class ScrollOutputWorker {
         let context = Context(point: point, flags: flags)
         if phase == .changed, let last = pending.last, case var .middle(input) = last,
            input.generation == middleGeneration, input.context == context,
-           input.emission.phase == .began || input.emission.phase == .changed {
-            let x = input.emission.dx + dx
-            let y = input.emission.dy + dy
+           input.phase == .began || input.phase == .changed {
+            let x = input.dx + dx
+            let y = input.dy + dy
             guard Self.valid(dx: x, dy: y, point: point) else { return }
-            input.emission.dx = x; input.emission.dy = y
+            input.dx = x; input.dy = y
             pending[pending.count - 1] = .middle(input)
         } else {
             if pending.count == Self.capacity {
@@ -151,7 +153,7 @@ final class ScrollOutputWorker {
                     pending.removeAll()
                 }
             }
-            pending.append(.middle(MiddleInput(emission: ScrollEmission(dx: dx, dy: dy, phase: phase),
+            pending.append(.middle(MiddleInput(dx: dx, dy: dy, phase: phase,
                                               context: context, generation: middleGeneration)))
         }
         wakeLocked()
@@ -188,13 +190,30 @@ final class ScrollOutputWorker {
         dirty = false
         ingressLock.unlock()
         reconcileCancellation()
+        var samples: [ScrollSample] = []
+        var sampleContext = wheelContext
+        var sampleGeneration: UInt64?
         for input in inputs {
             switch input {
-            case let .wheel(value): consume(value)
-            case let .middle(value): consume(value)
+            case let .wheel(value):
+                guard accepted(value) else { continue }
+                samples.append(ScrollSample(dx: value.dx, dy: value.dy, time: value.time))
+                sampleContext = value.context
+                sampleGeneration = value.generation
+            case let .middle(value):
+                consumeMiddle(value)
             }
         }
-        // Catch invalidation during a blocked post before accepting the next batch.
+        // Catch invalidation during a blocked post before accepting the batch.
+        reconcileCancellation()
+        if let generation = sampleGeneration, generation == outputWheelGeneration, !samples.isEmpty {
+            var context = wheelContext
+            for frame in engine.input(samples) {
+                if frame.phase == .began { context = sampleContext }
+                postWheel(frame, at: context, generation: generation)
+            }
+            if allowed(generation, stream: .wheel) { wheelContext = sampleContext }
+        }
         reconcileCancellation()
         updateTimer()
         ingressLock.lock()
@@ -206,60 +225,47 @@ final class ScrollOutputWorker {
         ingressLock.unlock()
     }
 
-    private func consume(_ input: WheelInput) {
-        guard allowed(input.generation, stream: .wheel), unlocked() else { return }
+    private func accepted(_ input: WheelInput) -> Bool {
+        guard allowed(input.generation, stream: .wheel), unlocked() else { return false }
         reconcileCancellation()
-        guard allowed(input.generation, stream: .wheel) else { return }
-        // Mirror the session's per-axis opposing-tail cancellation and reject
-        // accumulated output overflow, not just overflow in the ingress mailbox.
-        let x = Self.sameDirection(remainingX, input.dx) ? remainingX + input.dx : input.dx
-        let y = Self.sameDirection(remainingY, input.dy) ? remainingY + input.dy : input.dy
-        guard Self.valid(dx: x, dy: y, point: input.context.point) else { return }
-        remainingX = x; remainingY = y
-        let transitions = session.feed(dx: input.dx, dy: input.dy, at: input.time)
-        // Preserve the old momentum's flags and saved-point fallback before
-        // adopting new input context; actual output still samples the live pointer.
-        for emission in transitions { emitWheel(emission, generation: input.generation) }
-        wheelContext = input.context
+        return allowed(input.generation, stream: .wheel)
     }
 
-    private func consume(_ input: MiddleInput) {
+    private func consumeMiddle(_ input: MiddleInput) {
         guard allowed(input.generation, stream: .middle), unlocked() else { return }
         reconcileCancellation()
         guard allowed(input.generation, stream: .middle) else { return }
-        if input.emission.phase == .began, middleActive {
+        if input.phase == .began, middleActive {
             closeMiddle(generation: input.generation)
         }
-        var emission = input.emission
-        if emission.phase == .changed, !middleActive { emission.phase = .began }
-        if emission.phase == .ended || emission.phase == .cancelled {
+        var phase = input.phase
+        if phase == .changed, !middleActive { phase = .began }
+        if phase == .ended || phase == .cancelled {
             guard middleActive else { return }
         }
         middleContext = input.context
-        emitMiddle(emission, generation: input.generation)
+        postMiddle(dx: input.dx, dy: input.dy, phase: phase, generation: input.generation)
     }
 
     private func tick(at time: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))
         reconcileCancellation()
-        guard session.isActive, unlocked() else { updateTimer(); return }
+        guard engine.isActive, unlocked() else { updateTimer(); return }
         if !flagsSource().intersection([.maskControl, .maskAlternate, .maskCommand]).isEmpty {
             cancelWheel()
             reconcileCancellation()
             return
         }
         let generation = outputWheelGeneration
-        for emission in session.advance(to: time) {
-            remainingX -= emission.dx; remainingY -= emission.dy
-            emitWheel(emission, generation: generation)
+        for frame in engine.advance(to: time) {
+            postWheel(frame, at: wheelContext, generation: generation)
         }
-        if !session.isActive { remainingX = 0; remainingY = 0 }
         reconcileCancellation()
         updateTimer()
     }
 
     private func updateTimer() {
-        if !session.isActive {
+        if !engine.isActive {
             timer?.cancel()
             timer = nil
         } else if automaticTicks, timer == nil {
@@ -282,58 +288,79 @@ final class ScrollOutputWorker {
         ingressLock.unlock()
         if outputWheelGeneration != wheel {
             outputWheelGeneration = wheel
-            _ = session.cancel()
-            remainingX = 0; remainingY = 0
+            _ = engine.cancel()
             updateTimer()
             closeWheel(generation: wheel)
-            wheelBuilder.reset()
         }
         if outputMiddleGeneration != middle {
             outputMiddleGeneration = middle
             closeMiddle(generation: middle)
-            middleBuilder.reset()
         }
     }
 
     private func closeWheel(generation: UInt64) {
-        guard let phase = wheelPhase else { return }
-        let end: ScrollEmissionPhase = phase == .began || phase == .changed ? .cancelled : .momentumEnded
-        emitWheel(ScrollEmission(phase: end), generation: generation, closing: true)
+        let phase: ScrollPhase
+        switch postedWheelPhase {
+        case .began, .changed: phase = .cancelled
+        case .momentumBegan, .momentumChanged: phase = .momentumEnded
+        default: return
+        }
+        postWheel(ScrollFrame(phase: phase), at: wheelContext, generation: generation, closing: true)
     }
 
     private func closeMiddle(generation: UInt64) {
         guard middleActive else { return }
-        emitMiddle(ScrollEmission(phase: .cancelled), generation: generation, closing: true)
+        postMiddle(dx: 0, dy: 0, phase: .cancelled, generation: generation, closing: true)
     }
 
-    private func emitWheel(_ original: ScrollEmission, generation: UInt64, closing: Bool = false) {
-        guard allowed(generation, stream: .wheel, closing: closing), unlocked() else { return }
-        var emission = original
-        if emission.phase == .changed, wheelPhase == nil { emission.phase = .began }
-        if emission.phase == .momentumChanged, wheelPhase == nil { emission.phase = .momentumBegan }
-        if emission.phase == .ended || emission.phase == .cancelled || emission.phase == .momentumEnded {
-            guard wheelPhase != nil else { return }
-        }
-        guard let event = wheelBuilder.event(for: emission, at: outputPoint(fallback: wheelContext.point),
-                                             flags: wheelContext.flags),
+    private func postWheel(_ frame: ScrollFrame, at context: Context, generation: UInt64,
+                           closing: Bool = false) {
+        guard allowed(generation, stream: .wheel, closing: closing), unlocked(),
+              let event = eventFactory.event(for: frame, at: outputPoint(fallback: context.point),
+                                             flags: context.flags, timestamp: eventTimestamp()),
               unlocked(), allowed(generation, stream: .wheel, closing: closing) else { return }
         // Cancellation never waits on this call. Once committed here a post is
         // in flight; a later cancellation closes it on this queue, not the tap.
         postEvent(event)
-        switch emission.phase {
-        case .began, .changed, .momentumBegan, .momentumChanged: wheelPhase = emission.phase
-        case .ended, .cancelled, .momentumEnded: wheelPhase = nil
+        wheelContext = context
+        switch frame.phase {
+        case .began, .changed, .momentumBegan, .momentumChanged: postedWheelPhase = frame.phase
+        case .ended, .cancelled, .momentumEnded: postedWheelPhase = nil
         }
     }
 
-    private func emitMiddle(_ emission: ScrollEmission, generation: UInt64, closing: Bool = false) {
-        guard allowed(generation, stream: .middle, closing: closing), unlocked(),
-              let event = middleBuilder.event(for: emission, at: outputPoint(fallback: middleContext.point),
-                                              flags: middleContext.flags),
+    private func postMiddle(dx: Double, dy: Double, phase: ScrollPhase, generation: UInt64,
+                            closing: Bool = false) {
+        guard allowed(generation, stream: .middle, closing: closing), unlocked() else { return }
+        if phase == .ended || phase == .cancelled {
+            // Terminal phases carry no displacement; flush the carried pixel first.
+            if middleActive, !closing, let settled = middlePixels.settle() {
+                postMiddle(dx: Double(settled.dx), dy: Double(settled.dy), phase: .changed,
+                           generation: generation)
+            }
+            guard let event = eventFactory.event(for: ScrollFrame(phase: phase),
+                                                 at: outputPoint(fallback: middleContext.point),
+                                                 flags: middleContext.flags, timestamp: eventTimestamp()),
+                  unlocked(), allowed(generation, stream: .middle, closing: closing) else { return }
+            postEvent(event)
+            middleActive = false
+            middlePixels.reset()
+            return
+        }
+        guard let taken = middlePixels.take(dx: dx, dy: dy) else { return }
+        let actual: ScrollPhase = middleActive ? phase : .began
+        guard let event = eventFactory.event(for: ScrollFrame(dx: taken.dx, dy: taken.dy, phase: actual),
+                                             at: outputPoint(fallback: middleContext.point),
+                                             flags: middleContext.flags, timestamp: eventTimestamp()),
               unlocked(), allowed(generation, stream: .middle, closing: closing) else { return }
         postEvent(event)
-        middleActive = emission.phase == .began || emission.phase == .changed
-        if !middleActive { middleBuilder.reset() }
+        middleActive = true
+    }
+
+    /// CGEvent timestamps are nanoseconds since boot; created events default to 0.
+    private func eventTimestamp() -> UInt64 {
+        let time = clock()
+        return time.isFinite && time > 0 ? UInt64(time * 1_000_000_000) : 0
     }
 
     // Fresh synthetic scrolls follow the current pointer, not a possibly stale
@@ -353,7 +380,7 @@ final class ScrollOutputWorker {
     }
 
     // Lock-state queries are also output-only. Discard both active and queued
-    // motion while locked so unlocking cannot replay the old session's tail.
+    // motion while locked so unlocking cannot replay the old gesture's tail.
     private func unlocked() -> Bool {
         guard isLocked() else { return true }
         ingressLock.lock()
@@ -363,10 +390,10 @@ final class ScrollOutputWorker {
         outputWheelGeneration = wheelGeneration
         outputMiddleGeneration = middleGeneration
         ingressLock.unlock()
-        _ = session.cancel()
-        wheelBuilder.reset(); middleBuilder.reset()
-        wheelPhase = nil; middleActive = false
-        remainingX = 0; remainingY = 0
+        _ = engine.cancel()
+        postedWheelPhase = nil
+        middlePixels.reset()
+        middleActive = false
         updateTimer()
         return false
     }
@@ -397,7 +424,7 @@ final class ScrollOutputWorker {
     }
     func testAdvance(to time: TimeInterval) { queue.async { self.tick(at: time) } }
     func testBarrier() { queue.sync {} }
-    var testSessionActive: Bool { queue.sync { session.isActive } }
+    var testSessionActive: Bool { queue.sync { engine.isActive } }
     var testTimerActive: Bool { queue.sync { timer != nil } }
     #endif
 }

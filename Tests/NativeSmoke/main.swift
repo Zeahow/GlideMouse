@@ -20,39 +20,68 @@ for accessibility in [false, true] {
 }
 
 for dt in [1.0 / 30, 1.0 / 60, 1.0 / 120, 1.0 / 240] {
-    var session = SmoothScrollSession()
-    check(session.feed(dx: 75.25, dy: -120.75, at: 0).isEmpty, "feed waits for first frame")
-    var emissions: [ScrollEmission] = []
+    var engine = SmoothScrollEngine()
+    var frames = engine.input([ScrollSample(dx: 75.25, dy: -120.75, time: 0)])
+    check(frames.first?.phase == .began, "input emits its first frame immediately")
     var time = 0.0
     for _ in 0..<2000 {
         time += dt
-        emissions += session.advance(to: time)
-        if !session.isActive { break }
+        frames += engine.advance(to: time)
+        if !engine.isActive { break }
     }
-    check(!session.isActive, "scroll lifecycle terminates")
-    check(abs(emissions.reduce(0) { $0 + $1.dx } - 75.25) < 1e-9, "horizontal displacement conservation")
-    check(abs(emissions.reduce(0) { $0 + $1.dy } + 120.75) < 1e-9, "vertical displacement conservation")
-    check(emissions.first?.phase == .began, "scroll begins first")
-    check(emissions.filter { $0.phase == .began }.count == 1, "one begin")
-    check(emissions.filter { $0.phase == .ended }.count == 1, "one touch end")
-    check(emissions.filter { $0.phase == .momentumBegan }.count == 1, "one momentum begin")
-    check(emissions.last?.phase == .momentumEnded, "momentum paired with end")
+    check(!engine.isActive, "scroll lifecycle terminates")
+    check(frames.reduce(0) { $0 + Int($1.dx) } == 75, "horizontal displacement conserved to the nearest pixel")
+    check(frames.reduce(0) { $0 + Int($1.dy) } == -121, "vertical displacement conserved to the nearest pixel")
+    check(frames.first?.phase == .began, "scroll begins first")
+    check(frames.filter { $0.phase == .began }.count == 1, "one begin")
+    check(frames.filter { $0.phase == .ended }.count == 1, "one touch end")
+    check(frames.filter { $0.phase == .momentumBegan }.count == 1, "one momentum begin")
+    check(frames.last?.phase == .momentumEnded, "momentum paired with end")
 }
-var session = SmoothScrollSession()
-check(session.feed(dx: .nan, dy: 10, at: 0).isEmpty && !session.isActive, "nonfinite input rejected")
-session.feed(dx: 0, dy: 100, at: 1)
-check(session.advance(to: 1).isEmpty, "zero time freezes")
-_ = session.advance(to: 1.01)
-session.feed(dx: 0, dy: -10, at: 1.02)
-let reversed = session.advance(to: 1.03)
-check(reversed.reduce(0) { $0 + $1.dy } < 0, "opposing input brakes old tail")
-check(session.cancel().map(\.phase) == [.cancelled], "cancel pairs touch")
-check(session.cancel().isEmpty && !session.isActive, "cancellation idempotent")
-session.feed(dx: 0, dy: 100, at: 2)
-_ = session.advance(to: 2.01)
-_ = session.advance(to: 2.10)
-check(session.feed(dx: 0, dy: 20, at: 2.11).map(\.phase) == [.momentumEnded], "new touch ends prior momentum")
-check(session.advance(to: 2.12).first?.phase == .began, "reengagement has fresh begin")
+var engine = SmoothScrollEngine()
+check(engine.input([ScrollSample(dx: .nan, dy: 10, time: 0)]).isEmpty && !engine.isActive, "nonfinite input rejected")
+let opened = engine.input([ScrollSample(dx: 0, dy: 100, time: 1)])
+check(opened.count == 1 && opened[0].phase == .began, "input opens the gesture immediately")
+check(engine.advance(to: 1).isEmpty, "zero time freezes")
+_ = engine.advance(to: 1.01)
+_ = engine.input([ScrollSample(dx: 0, dy: -10, time: 1.02)])
+let reversed = engine.advance(to: 1.03)
+check(reversed.reduce(0) { $0 + Int($1.dy) } < 0, "opposing input brakes old tail")
+check(engine.cancel().map(\.phase) == [.cancelled], "cancel pairs touch")
+check(engine.cancel().isEmpty && !engine.isActive, "cancellation idempotent")
+_ = engine.input([ScrollSample(dx: 0, dy: 100, time: 2)])
+_ = engine.advance(to: 2.01)
+_ = engine.advance(to: 2.10)
+let reengaged = engine.input([ScrollSample(dx: 0, dy: 20, time: 2.11)])
+check(reengaged.contains { $0.phase == .momentumEnded }, "new touch ends prior momentum")
+check(reengaged.last?.phase == .began, "reengagement has fresh begin")
+var primed = SmoothScrollEngine()
+let first = primed.input([ScrollSample(dx: 0, dy: 70, time: 10)])
+check(first.count == 1 && first[0].phase == .began && first[0].dy > 0, "fresh input emits its first frame immediately")
+check(!primed.awaitingFirstFrame, "first frame consumes the awaiting state")
+check(primed.advance(to: 10).isEmpty, "first frame leaves the frame clock at input time")
+let afterFirst = primed.advance(to: 10 + 1.0 / 120.0)
+check(afterFirst.first?.phase == .changed && afterFirst.first!.dy < first[0].dy, "next tick continues with real elapsed time")
+var primedTotal = Int(first.reduce(0) { $0 + $1.dy }) + Int(afterFirst.reduce(0) { $0 + $1.dy })
+var primedTime = 10 + 1.0 / 120.0
+var primedPhases = first.map(\.phase) + afterFirst.map(\.phase)
+while primed.isActive && primedTime < 20 {
+    primedTime += 1.0 / 120.0
+    let step = primed.advance(to: primedTime)
+    primedTotal += Int(step.reduce(0) { $0 + $1.dy })
+    primedPhases += step.map(\.phase)
+}
+check(primedTotal == 70, "primed gesture still conserves displacement")
+check(primedPhases.first == .began && primedPhases.last == .momentumEnded, "primed lifecycle remains paired")
+var tiny = SmoothScrollEngine()
+let tinyFrames = tiny.input([ScrollSample(dx: 0, dy: 0.001, time: 0)])
+check(tinyFrames.isEmpty && !tiny.isActive, "sub-pixel gesture closes without posting a frame")
+var momentumEngine = SmoothScrollEngine()
+_ = momentumEngine.input([ScrollSample(dx: 0, dy: 100, time: 0)])
+_ = momentumEngine.advance(to: 0.01); _ = momentumEngine.advance(to: 0.1)
+let endedPrior = momentumEngine.input([ScrollSample(dx: 0, dy: 50, time: 0.11)])
+check(endedPrior.contains { $0.phase == .momentumEnded } && endedPrior.last?.phase == .began,
+      "reengagement closes momentum and begins immediately")
 
 let mouse: [String: Any] = ["Product": "Test Mouse", "PrimaryUsagePage": 1, "PrimaryUsage": 2]
 let trackpad: [String: Any] = ["Product": "Touch Device", "DeviceUsagePairs": [["DeviceUsagePage": 13, "DeviceUsage": 5]]]
@@ -111,21 +140,40 @@ let preciseWheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCou
 preciseWheel.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
 check(ScrollEventTransform.scrollDistance(preciseWheel).dy == 12, "continuous precise event keeps pixel distance")
 
-var builder = ScrollEventBuilder()
-let phases: [(ScrollEmissionPhase, Int64, Int64)] = [(.began, 1, 0), (.changed, 2, 0), (.ended, 4, 0),
-                                                   (.cancelled, 8, 0), (.momentumBegan, 0, 1),
-                                                   (.momentumChanged, 0, 2), (.momentumEnded, 0, 3)]
+let factory = ScrollEventFactory()
+let phases: [(ScrollPhase, Int64, Int64)] = [(.began, 1, 0), (.changed, 2, 0), (.ended, 4, 0),
+                                             (.cancelled, 8, 0), (.momentumBegan, 0, 1),
+                                             (.momentumChanged, 0, 2), (.momentumEnded, 0, 3)]
 for (phase, scroll, momentum) in phases {
-    let output = builder.event(for: ScrollEmission(phase: phase), at: .zero)!
+    let active = scroll == 1 || scroll == 2 || momentum == 1 || momentum == 2
+    let frame = active ? ScrollFrame(dx: 1, dy: 1, phase: phase) : ScrollFrame(phase: phase)
+    let output = factory.event(for: frame, at: .zero)!
     check(output.getIntegerValueField(.scrollWheelEventScrollPhase) == scroll, "native scroll phase encoding")
     check(output.getIntegerValueField(.scrollWheelEventMomentumPhase) == momentum, "native momentum phase encoding")
     check(output.getIntegerValueField(.eventSourceUserData) == glideEventMarker, "synthetic loop marker")
+    if !active {
+        check(output.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0
+              && output.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 0,
+              "terminal phase never carries displacement")
+    }
 }
-let built = builder.event(for: ScrollEmission(dx: 12, dy: -23, phase: .began), at: CGPoint(x: 100, y: 200))!
-check(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -23, "builder vertical pixels actual \(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))")
-check(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 12, "builder horizontal pixels")
+let built = factory.event(for: ScrollFrame(dx: 12, dy: -23, phase: .began), at: CGPoint(x: 100, y: 200),
+                          timestamp: 7_000_000_000)!
+check(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -23, "factory vertical pixels actual \(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))")
+check(built.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 12, "factory horizontal pixels")
 check(built.location == CGPoint(x: 100, y: 200), "original scroll location retained")
-check(builder.event(for: ScrollEmission(dx: .infinity, dy: 1, phase: .changed), at: .zero) == nil, "invalid synthetic delta rejected")
+check(built.timestamp == 7_000_000_000, "synthetic event carries a real nanosecond timestamp")
+var pixels = PixelScrollAccumulator()
+check(pixels.take(dx: 0.2, dy: 0.3) == nil,
+      "sub-pixel frame is skipped instead of posting a no-op wheel event")
+check(pixels.take(dx: 0.6, dy: 0) == nil, "skipped fraction carries into the next frame")
+let accumulated = pixels.take(dx: 0.6, dy: 0)
+check(accumulated?.dx == 1 && accumulated?.dy == 0, "accumulated fraction is eventually emitted")
+check(pixels.take(dx: 0.4, dy: 0) == nil, "fraction below one pixel still skipped")
+let settled = pixels.settle()
+check(settled?.dx == 1 && settled?.dy == 0, "terminal settle rounds the carried fraction")
+check(pixels.settle() == nil, "settle does not repeat the same pixel")
+check(pixels.take(dx: .infinity, dy: 1) == nil, "nonfinite frame rejected")
 let oldSettings = Data("{\"scrollSpeed\":3.5,\"reverseVertical\":false,\"enabled\":false}".utf8)
 let migrated = try JSONDecoder().decode(AppSettings.self, from: oldSettings)
 check(migrated.scrollSpeed == 3.5 && !migrated.reverseVertical && !migrated.enabled, "existing settings survive new fields")

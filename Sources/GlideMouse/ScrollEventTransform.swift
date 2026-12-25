@@ -79,44 +79,31 @@ enum ScrollEventTransform {
     }
 }
 
-struct ScrollEventBuilder {
-    private var remainderX = 0.0
-    private var remainderY = 0.0
-    mutating func reset() { remainderX = 0; remainderY = 0 }
-
-    mutating func event(for emission: ScrollEmission, at point: CGPoint,
-                        flags: CGEventFlags = []) -> CGEvent? {
-        guard emission.dx.isFinite, emission.dy.isFinite else { return nil }
-        remainderX += emission.dx
-        remainderY += emission.dy
-        let closes: Bool
-        switch emission.phase {
-        case .ended, .cancelled, .momentumEnded: closes = true
-        default: closes = false
-        }
-        let rawX = closes ? remainderX.rounded() : remainderX.rounded(.towardZero)
-        let rawY = closes ? remainderY.rounded() : remainderY.rounded(.towardZero)
-        let x = Int32(min(Double(Int32.max), max(Double(Int32.min), rawX)))
-        let y = Int32(min(Double(Int32.max), max(Double(Int32.min), rawY)))
+/// Builds one platform scroll event from a finished engine frame.
+struct ScrollEventFactory {
+    func event(for frame: ScrollFrame, at point: CGPoint,
+               flags: CGEventFlags = [], timestamp: UInt64 = 0) -> CGEvent? {
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                                  wheel1: y, wheel2: x, wheel3: 0) else { return nil }
-        remainderX -= Double(x)
-        remainderY -= Double(y)
-        if emission.phase == .cancelled || emission.phase == .momentumEnded { reset() }
+                                  wheel1: frame.dy, wheel2: frame.dx, wheel3: 0) else { return nil }
         event.location = point
         event.flags = flags
+        // A created CGEvent has timestamp 0. WebKit and AppKit use the timestamp for
+        // velocity, axis filtering and momentum state, so stamp each event like a real one.
+        event.timestamp = timestamp
         event.setIntegerValueField(.eventSourceUserData, value: glideEventMarker)
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         // The line setter also rewrites point/fixed fields (observed with real CGEvents).
         // Set line values FIRST, then restore precise fractions and pixels LAST.
+        let x = Int64(frame.dx)
+        let y = Int64(frame.dy)
         event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: Int64((Double(y) / 10).rounded()))
         event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: Int64((Double(x) / 10).rounded()))
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(y) / 10)
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(x) / 10)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(y))
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(x))
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: y)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: x)
         let phases: (scroll: Int64, momentum: Int64)
-        switch emission.phase {
+        switch frame.phase {
         case .began: phases = (1, 0)
         case .changed: phases = (2, 0)
         case .ended: phases = (4, 0)

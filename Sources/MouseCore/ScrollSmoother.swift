@@ -11,6 +11,7 @@ public struct ScrollSmoother {
     public init() {}
 
     public var hasPending: Bool { pendingX != 0 || pendingY != 0 }
+    public var pending: (dx: Double, dy: Double) { (pendingX, pendingY) }
 
     /// Rejects the entire sample if either component or its accumulated sum
     /// is nonfinite. Opposing input cancels pending displacement naturally.

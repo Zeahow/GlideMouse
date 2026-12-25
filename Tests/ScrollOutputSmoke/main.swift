@@ -105,17 +105,26 @@ func verifyPairs(_ events: [CGEvent]) {
     var touching = false
     var momentum = false
     for event in events {
-        switch event.getIntegerValueField(.scrollWheelEventScrollPhase) {
+        let scroll = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        let mom = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        switch scroll {
         case 1: check(!touching && !momentum, "touch begin follows completed stream"); touching = true
         case 2: check(touching, "touch change has begin")
         case 4, 8: check(touching, "touch terminal has begin"); touching = false
         default: break
         }
-        switch event.getIntegerValueField(.scrollWheelEventMomentumPhase) {
+        switch mom {
         case 1: check(!touching && !momentum, "momentum begin follows touch end"); momentum = true
         case 2: check(momentum, "momentum change has begin")
         case 3: check(momentum, "momentum terminal has begin"); momentum = false
         default: break
+        }
+        let x = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        let y = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        if scroll == 4 || scroll == 8 || mom == 3 {
+            check(x == 0 && y == 0, "terminal phase carries no displacement")
+        } else if scroll == 1 || scroll == 2 || mom == 1 || mom == 2 {
+            check(x != 0 || y != 0, "active phase carries visible displacement")
         }
     }
     check(!touching && !momentum, "all posted native phases are paired")
@@ -174,7 +183,7 @@ for cancellation in ["wheel", "settings", "focus", "pause", "shutdown"] {
 // A post already in flight is allowed to finish; cancellation itself never waits
 // on that post and closes the actually posted begin, without any queued feeds.
 let blocked = Fixture(blockFirstPost: true)
-blocked.feed(0, 100); blocked.worker.testBarrier(); blocked.worker.testAdvance(to: 0.01)
+blocked.feed(0, 100)
 wait(blocked.recorder.entered!, "injected post blocks on output queue")
 let cancelDone = DispatchSemaphore(value: 0)
 DispatchQueue.global().async {
@@ -207,7 +216,6 @@ let sourceWorker = ScrollOutputWorker(testQueue: sourceQueue, isLocked: {
     return false
 }, postEvent: sourceRecorder.post)
 sourceWorker.feedWheel(dx: 0, dy: 100, at: 0, point: point, flags: [])
-sourceWorker.testBarrier(); sourceWorker.testAdvance(to: 0.01)
 wait(sourceEntered, "output lock-state query can block independently of ingress")
 sourceWorker.cancelAll()
 sourceRelease.signal(); sourceWorker.testBarrier()
@@ -337,13 +345,15 @@ let liveA = CGPoint(x: 500, y: 600)
 let liveB = CGPoint(x: 700, y: 800)
 let liveC = CGPoint(x: 900, y: 1_000)
 liveWheel.sources.setLocation(liveA)
+let liveWheelRelease = liveWheel.blockQueue()
 liveWheel.feed(0, Double(originalWheelDelta), at: originalWheel.location, flags: originalWheel.flags)
-liveWheel.worker.testBarrier()
 check(liveWheel.sources.locationQueryCount == 0, "wheel ingress does not sample or construct live cursor events")
+liveWheelRelease.signal(); liveWheel.worker.testBarrier()
+check(liveWheel.recorder.all.last?.location == liveA, "wheel begin samples current pointer at emission, not at ingress")
 liveWheel.sources.setLocation(liveB); liveWheel.advance(0.01)
-check(liveWheel.recorder.all.last?.location == liveB, "wheel begin samples current pointer at emission, not at ingress")
+check(liveWheel.recorder.all.last?.location == liveB, "wheel changed follows newly sampled pointer")
 liveWheel.sources.setLocation(liveC); liveWheel.advance(0.02)
-check(liveWheel.recorder.all.last?.location == liveC, "wheel changed follows newly sampled pointer")
+check(liveWheel.recorder.all.last?.location == liveC, "wheel changed follows live pointer")
 liveWheel.sources.setLocation(liveA); liveWheel.worker.cancelWheel(); liveWheel.worker.testBarrier()
 check(liveWheel.recorder.all.last?.location == liveA, "wheel cancellation also samples the current pointer")
 check(liveWheel.recorder.all.allSatisfy { $0.flags == .maskShift }, "live location does not replace saved ingress modifiers")
@@ -396,7 +406,6 @@ let liveSourceWorker = ScrollOutputWorker(testQueue: liveSourceQueue, liveLocati
     return liveA
 }, postEvent: liveSourceRecorder.post)
 liveSourceWorker.feedWheel(dx: 0, dy: 100, at: 0, point: point, flags: [])
-liveSourceWorker.testBarrier(); liveSourceWorker.testAdvance(to: 0.01)
 wait(liveSourceEntered, "live pointer source is independent of input callback")
 liveSourceWorker.cancelAll()
 liveSourceRelease.signal(); liveSourceWorker.testBarrier()
@@ -430,9 +439,41 @@ for stream in ["wheel", "middle"] {
 let modifiers = Fixture()
 modifiers.feed(0, 100); modifiers.worker.testBarrier(); modifiers.advance(0.01)
 modifiers.sources.setFlags(.maskCommand); modifiers.advance(0.02)
-check(scrollPhases(modifiers.recorder.all) == [1, 8], "output frame independently cancels command-modified wheel tail")
+check(scrollPhases(modifiers.recorder.all) == [1, 2, 8], "output frame independently cancels command-modified wheel tail")
 verifyPairs(modifiers.recorder.all)
 modifiers.worker.shutdown(); modifiers.worker.testBarrier()
+
+// Fresh input posts its first frame as soon as the drain runs, without waiting
+// for a timer tick; synthetic timestamps follow the monotonic clock in nanoseconds.
+var stampClock = 12.5
+let stampQueue = DispatchQueue(label: "timestamped-output")
+stampQueue.setSpecific(key: outputKey, value: 1)
+let stampRecorder = Recorder()
+let stampWorker = ScrollOutputWorker(testQueue: stampQueue, clock: { stampClock },
+                                     postEvent: stampRecorder.post)
+stampWorker.feedWheel(dx: 0, dy: 70, at: 12.5, point: point, flags: [])
+stampWorker.testBarrier()
+check(stampRecorder.all.count == 1, "first frame is posted during drain, before any timer tick")
+check(stampRecorder.all[0].getIntegerValueField(.scrollWheelEventScrollPhase) == 1,
+      "immediate frame is the began phase")
+check(stampRecorder.all[0].getIntegerValueField(.scrollWheelEventPointDeltaAxis1) > 0,
+      "immediate frame carries visible displacement")
+check(stampRecorder.all[0].timestamp == 12_500_000_000, "synthetic frame timestamp uses monotonic nanoseconds")
+stampClock = 12.5 + 1.0 / 120.0
+stampWorker.testAdvance(to: stampClock); stampWorker.testBarrier()
+check(stampRecorder.all.count == 2 && stampRecorder.all[1].timestamp == UInt64(stampClock * 1_000_000_000),
+      "following frame carries its own timestamp")
+check(stampRecorder.all[1].getIntegerValueField(.scrollWheelEventPointDeltaAxis1) > 0,
+      "following frame advances the gesture")
+for _ in 0..<600 {
+    stampClock += 1.0 / 120.0
+    stampWorker.testAdvance(to: stampClock); stampWorker.testBarrier()
+}
+let stampEvents = stampRecorder.all
+check(pixels(stampEvents, .scrollWheelEventPointDeltaAxis1) == 70, "immediate first frame conserves total displacement")
+check(stampEvents.allSatisfy { $0.timestamp > 0 }, "every posted frame is timestamped")
+verifyPairs(stampEvents)
+stampWorker.shutdown(); stampWorker.testBarrier()
 
 // Also exercise the real active-only 120 Hz dispatch timer with entirely injected
 // clock, lock state, modifier state and posting; this still injects no system input.
